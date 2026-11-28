@@ -1,797 +1,83 @@
-from dotenv import load_dotenv
+"""PDF Chatbot: the web interface. Run with `python app.py`."""
+
+import html
 import os
-import fitz
-import time
+import threading
+
 import gradio as gr
-import json
-import urllib.parse
-import urllib.request
 
-from google import genai
-from google.genai import types, errors
+import chat
+import llm
+import rag
+import config
 
+CSS = """
+.gradio-container { max-width: 820px !important; width: 100% !important; margin: auto !important; }
+footer { display: none !important; }
 
-# ==========================================
-# 1. GEMINI CONNECTION
-# ==========================================
-load_dotenv()
-api_key = os.environ["GEMINI_API_KEY"]
-client = genai.Client(api_key=api_key)
+#chat-window { border: none !important; box-shadow: none !important; background: transparent !important; }
+#chat-window .message { font-size: 15px; line-height: 1.65; }
+#chat-window .message.user {
+    background: #e8f1ff !important; color: #111827 !important;
+    border: none !important; border-radius: 18px !important;
+}
+#chat-window .message.user * { color: #111827 !important; }
+.dark #chat-window .message.user { background: #1e3a5f !important; }
+.dark #chat-window .message.user, .dark #chat-window .message.user * { color: #f1f5f9 !important; }
+#chat-window .message.bot { background: transparent !important; border: none !important; }
+#chat-window table { border-collapse: collapse; margin: 8px 0; }
+#chat-window th, #chat-window td { border: 1px solid var(--border-color-primary); padding: 6px 10px; }
 
-CHAT_MODEL = "gemini-3.5-flash-lite"
-EMBED_MODEL = "gemini-embedding-001"
+.file-card {
+    display: flex; align-items: center; gap: 12px; padding: 10px 16px; margin: 2px 0;
+    border: 1px solid var(--border-color-primary); border-radius: 14px;
+    background: var(--background-fill-primary);
+}
+.file-card .icon {
+    background: #ef4444; color: #fff !important; font-size: 11px; font-weight: 700;
+    padding: 8px 6px; border-radius: 8px;
+}
+.file-card small { color: var(--body-text-color-subdued) !important; }
 
-system_prompt = """
-You are a friendly AI assistant.
-Answer questions in simple English.
-Be polite and helpful.
-Give practical examples when useful.
+#message-box { border-radius: 24px !important; }
+
+/* Send arrow normally; it turns into a Stop button while the AI is working */
+body:not(:has(.wrap.generating)) #message-box .stop-button { display: none !important; }
+body:has(.wrap.generating) #message-box .submit-button { display: none !important; }
+#status { margin: 0; color: var(--body-text-color-subdued); font-size: 13px; }
+#status-row { align-items: center; }
 """
 
 
-# ==========================================
-# 2. WIKIMEDIA IMAGE SEARCH
-# ==========================================
+# ------------------------------------------
+# Small helpers
+# ------------------------------------------
 
-def search_images(query):
+def file_card(name):
+    """A little 'PDF' attachment card shown above the user's message."""
+    return (f'<div class="file-card"><span class="icon">PDF</span>'
+            f'<span><b>{html.escape(name)}</b><br><small>PDF</small></span></div>')
 
-    url = "https://commons.wikimedia.org/w/api.php"
 
-    params = {
-        "action": "query",
-        "generator": "search",
-        "gsrsearch": query,
-        "gsrnamespace": 6,
-        "gsrlimit": 6,
-        "prop": "imageinfo",
-        "iiprop": "url|extmetadata",
-        "iiurlwidth": 500,
-        "format": "json"
-    }
+def status_text(document=None, busy=None):
+    """One quiet line under the chat; empty when no PDF is loaded."""
+    if busy:
+        return f"⏳ Processing {busy}..."
 
-    try:
+    if document:
+        return (f"📄 {', '.join(document.names)} · {document.pages} pages · "
+                "ready for questions")
 
-        encoded_params = urllib.parse.urlencode(params)
+    return ""
 
-        request = urllib.request.Request(
-            f"{url}?{encoded_params}",
-            headers={
-                "User-Agent": "MyFirstAIChatbot/1.0"
-            }
-        )
 
-        with urllib.request.urlopen(request, timeout=20) as response:
-            data = json.loads(response.read().decode("utf-8"))
-
-        pages = data.get("query", {}).get("pages", {})
-
-        results = []
-
-        for page in pages.values():
-
-            image_info = page.get("imageinfo", [])
-
-            if not image_info:
-                continue
-
-            info = image_info[0]
-            metadata = info.get("extmetadata", {})
-
-            results.append({
-                "title": page.get("title", "Untitled"),
-                "image_url": info.get("thumburl", info.get("url")),
-                "source_url": info.get("descriptionurl", ""),
-                "license": metadata.get(
-                    "LicenseShortName", {}
-                ).get("value", "License not specified"),
-                "artist": metadata.get(
-                    "Artist", {}
-                ).get("value", "Unknown author")
-            })
-
-        return results
-
-    except Exception as e:
-
-        print("Image search error:", e)
-        return []
-    
-# ==========================================
-# IMAGE SEARCH REQUEST DETECTION
-# ==========================================
-
-def is_image_search_request(message):
-
-    message = message.lower().strip()
-
-    keywords = [
-        "show me images",
-        "show images",
-        "show me pictures",
-        "show pictures",
-        "show me photos",
-        "show photos",
-        "find images",
-        "find pictures",
-        "find photos",
-        "search images",
-        "search for images",
-        "search pictures",
-        "display images",
-        "display pictures",
-        "get images",
-        "get photos"
-    ]
-
-    image_words = ["image", "images", "picture", "pictures",
-                   "photo", "photos"]
-
-    return (
-        any(keyword in message for keyword in keywords)
-        or any(message.endswith(word) for word in image_words)
-    )
-
-# ==========================================
-# EXTRACT IMAGE SEARCH QUERY
-# ==========================================
-
-def extract_image_query(message):
-
-    prefixes = [
-        "show me images of",
-        "show images of",
-        "show me pictures of",
-        "show pictures of",
-        "show me photos of",
-        "show photos of",
-        "find images of",
-        "find pictures of",
-        "find photos of",
-        "search images for",
-        "search for images of",
-        "search pictures of",
-        "display images of",
-        "display pictures of",
-        "get images of",
-        "get photos of"
-    ]
-
-    message = message.strip()
-
-    for prefix in prefixes:
-
-        if message.lower().startswith(prefix):
-            return message[len(prefix):].strip()
-
-    return message
-
-
-# ==========================================
-# FORMAT IMAGE SEARCH RESULTS
-# ==========================================
-
-def format_image_results(results, query):
-
-    if not results:
-        return f"Sorry, I couldn't find images for **{query}**."
-
-    answer = f"## Images found for: {query}\n\n"
-
-    for index, image in enumerate(results, start=1):
-
-        answer += f"### {index}. {image['title']}\n\n"
-
-        answer += f"![{image['title']}]({image['image_url']})\n\n"
-
-        answer += (
-            f"**Author:** {image['artist']}\n\n"
-            f"**License:** {image['license']}\n\n"
-            f"[View original image and licence]({image['source_url']})\n\n"
-            "---\n\n"
-        )
-
-    return answer
-
-
-# ==========================================
-# 2. PDF TEXT EXTRACTION
-# ==========================================
-
-def extract_pdf_text(pdf_path):
-
-    extracted_pages = []
-    filename = os.path.basename(pdf_path)
-
-    try:
-
-        pdf = fitz.open(pdf_path)
-
-        for page_number, page in enumerate(pdf, start=1):
-
-            page_text = page.get_text("text")
-
-            if page_text.strip():
-
-                extracted_pages.append({
-                    "source": filename,
-                    "page": page_number,
-                    "text": page_text
-                })
-
-        pdf.close()
-
-        return extracted_pages if extracted_pages else None
-
-    except Exception as e:
-
-        print("PDF extraction error:", repr(e), flush=True)
-        return None
-
-
-# ==========================================
-# 3. TEXT CHUNKING
-# ==========================================
-
-def create_chunks(extracted_pages, chunk_size=500, overlap=100):
-
-    chunks = []
-
-    for page in extracted_pages:
-
-        words = page["text"].split()
-
-        start = 0
-
-        while start < len(words):
-
-            end = start + chunk_size
-
-            chunk_text = " ".join(words[start:end])
-
-            chunks.append({
-                "source": page["source"],
-                "page": page["page"],
-                "text": chunk_text
-            })
-
-            start += chunk_size - overlap
-
-    return chunks
-
-
-# ==========================================
-# 4. GEMINI EMBEDDINGS
-# ==========================================
-
-def generate_embeddings(texts, task_type):
-
-    all_embeddings = []
-    batch_size = 6
-
-    for start in range(0, len(texts), batch_size):
-
-        batch = texts[start:start + batch_size]
-
-        for attempt in range(3):
-
-            try:
-
-                result = client.models.embed_content(
-                    model=EMBED_MODEL,
-                    contents=batch,
-                    config=types.EmbedContentConfig(
-                        task_type=task_type,
-                        output_dimensionality=768
-                    )
-                )
-
-                for embedding in result.embeddings:
-                    all_embeddings.append(embedding.values)
-
-                break
-
-            except errors.ClientError as e:
-
-                if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-
-                    if attempt == 2:
-                        raise
-
-                    wait_time = 60 * (attempt + 1)
-
-                    print(
-                        f"Embedding quota reached. "
-                        f"Retrying in {wait_time} seconds...",
-                        flush=True
-                    )
-
-                    time.sleep(wait_time)
-
-                else:
-                    raise
-
-        if start + batch_size < len(texts):
-
-            print(
-                f"Processed {len(all_embeddings)} "
-                f"of {len(texts)} chunks",
-                flush=True
-            )
-
-            time.sleep(10)
-
-    return all_embeddings
-
-
-# ==========================================
-# 5. PROCESS MULTIPLE PDF FILES
-# ==========================================
-
-def process_pdfs(pdf_paths):
-
-    if not pdf_paths:
-        return None, "No PDF files were uploaded."
-
-    all_pages = []
-
-    try:
-
-        for pdf_path in pdf_paths:
-
-            if not pdf_path.lower().endswith(".pdf"):
-                continue
-
-            extracted_pages = extract_pdf_text(pdf_path)
-
-            if extracted_pages:
-                all_pages.extend(extracted_pages)
-
-        if not all_pages:
-
-            return None, (
-                "No readable PDF text found. "
-                "Scanned PDFs may require OCR."
-            )
-
-        chunks = create_chunks(all_pages)
-
-        if not chunks:
-            return None, "No text chunks could be created."
-
-        # Limit for the current free hosting version
-        if len(chunks) > 500:
-
-            return None, (
-                "These PDFs contain too much text. "
-                "Please upload fewer or smaller PDFs."
-            )
-
-        chunk_texts = [
-            chunk["text"] for chunk in chunks
-        ]
-
-        embeddings = generate_embeddings(
-            chunk_texts,
-            "RETRIEVAL_DOCUMENT"
-        )
-
-        rag_data = {
-            "chunks": chunks,
-            "embeddings": embeddings
-        }
-
-        filenames = list(dict.fromkeys(
-            page["source"] for page in all_pages
-        ))
-
-        status = (
-            f"Successfully processed {len(filenames)} PDF(s), "
-            f"{len(all_pages)} readable pages and "
-            f"{len(chunks)} chunks.\n\n"
-            f"Documents: {', '.join(filenames)}"
-        )
-
-        return rag_data, status
-
-    except Exception as e:
-
-        print("PDF processing error:", repr(e), flush=True)
-
-        return None, (
-            "PDF processing failed. Please try again later."
-        )
-
-
-# ==========================================
-# 6. COSINE SIMILARITY RETRIEVAL
-# ==========================================
-
-def retrieve_chunks(question, rag_data):
-
-    query_result = client.models.embed_content(
-        model=EMBED_MODEL,
-        contents=question,
-        config=types.EmbedContentConfig(
-            task_type="RETRIEVAL_QUERY",
-            output_dimensionality=768
-        )
-    )
-
-    query_embedding = query_result.embeddings[0].values
-
-    scored_chunks = []
-
-    for index, document_embedding in enumerate(
-        rag_data["embeddings"]
-    ):
-
-        similarity = sum(
-            a * b
-            for a, b in zip(
-                query_embedding,
-                document_embedding
-            )
-        )
-
-        scored_chunks.append((similarity, index))
-
-    scored_chunks.sort(
-        key=lambda item: item[0],
-        reverse=True
-    )
-
-    top_results = scored_chunks[:4]
-
-    retrieved = []
-
-    for score, index in top_results:
-
-        retrieved.append({
-            "score": score,
-            "source": rag_data["chunks"][index]["source"],
-            "page": rag_data["chunks"][index]["page"],
-            "text": rag_data["chunks"][index]["text"]
-        })
-
-    return retrieved
-
-def search_notes(query, rag_data):
-
-    if not rag_data or not rag_data.get("embeddings"):
-        return "No PDF document is uploaded. Please upload a PDF first."
-
-    results = retrieve_chunks(query, rag_data)
-
-    if not results:
-        return "No relevant information found in the uploaded document."
-
-    answer = ""
-
-    for item in results:
-        answer += (
-            f"\nSource: {item['source']}"
-            f"\nPage: {item['page']}"
-            f"\nContent: {item['text']}\n"
-        )
-
-    return answer
-
-import ast
-import operator
-
-def calculator(expression):
-
-    allowed_operators = {
-        ast.Add: operator.add,
-        ast.Sub: operator.sub,
-        ast.Mult: operator.mul,
-        ast.Div: operator.truediv,
-        ast.Pow: operator.pow,
-        ast.Mod: operator.mod
-    }
-
-    def calculate(node):
-
-        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
-            return node.value
-
-        if isinstance(node, ast.BinOp) and type(node.op) in allowed_operators:
-            return allowed_operators[type(node.op)](
-                calculate(node.left),
-                calculate(node.right)
-            )
-
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-            value = calculate(node.operand)
-            return value if isinstance(node.op, ast.UAdd) else -value
-
-        raise ValueError("Invalid mathematical expression")
-
-    try:
-        tree = ast.parse(expression, mode="eval")
-        result = calculate(tree.body)
-        return str(result)
-
-    except Exception:
-        return "Unable to calculate. Please provide a valid mathematical expression."
-
-
-# Day 10: Gemini Tool Definitions
-
-calculator_declaration = types.FunctionDeclaration(
-    name="calculator",
-    description="Calculate mathematical expressions such as addition, subtraction, multiplication, division and percentages.",
-    parameters_json_schema={
-        "type": "object",
-        "properties": {
-            "expression": {
-                "type": "string",
-                "description": "Mathematical expression to calculate. Example: 15 * 2480 / 100"
-            }
-        },
-        "required": ["expression"]
-    }
-)
-
-
-search_notes_declaration = types.FunctionDeclaration(
-    name="search_notes",
-    description="Search the uploaded PDF document and retrieve relevant information to answer questions about it.",
-    parameters_json_schema={
-        "type": "object",
-        "properties": {
-            "query": {
-                "type": "string",
-                "description": "Question or topic to search for in the uploaded PDF."
-            }
-        },
-        "required": ["query"]
-    }
-)
-
-
-agent_tool = types.Tool(
-    function_declarations=[
-        calculator_declaration,
-        search_notes_declaration
-    ]
-)
-
-# Day 10: AI Agent Think-Act-Observe Loop
-
-def run_agent(user_question, rag_data):
-
-    contents = [
-        types.Content(
-            role="user",
-            parts=[
-                types.Part.from_text(
-                    text=(
-                        "You are a reliable AI assistant. "
-"Use the calculator for mathematical calculations. "
-"Use search_notes for questions about the uploaded PDF. "
-"For PDF questions, answer ONLY using information returned by search_notes. "
-"Never guess, assume, or add information from outside the retrieved document. "
-"If the retrieved information does not contain the answer, say: "
-"'I don't know based on the uploaded document.' "
-"Preserve exact numbers, dates, and time periods from the document. "
-"Never invent page numbers or examples. "
-"If a tool is not needed, answer normally.\n\n"
-                        f"User question: {user_question}"
-                    )
-                )
-            ]
-        )
-    ]
-
-    # Maximum 5 agent steps
-    for step in range(5):
-
-        response = client.models.generate_content(
-            model="gemini-3.5-flash-lite",
-            contents=contents,
-            config=types.GenerateContentConfig(
-                tools=[agent_tool]
-            )
-        )
-
-        function_calls = response.function_calls
-
-        # No tool requested: return final answer
-        if not function_calls:
-            return response.text or "I could not generate an answer."
-
-        # Store Gemini's tool request
-        contents.append(response.candidates[0].content)
-
-        function_response_parts = []
-
-        # Execute requested tools
-        for function_call in function_calls:
-
-            args = function_call.args
-
-            try:
-                if function_call.name == "calculator":
-
-                    result = calculator(
-                        args["expression"]
-                    )
-
-                elif function_call.name == "search_notes":
-
-                    result = search_notes(
-                        args["query"],
-                        rag_data
-                    )
-
-                else:
-                    result = "Unknown tool requested."
-
-            except Exception as error:
-                result = f"Tool error: {str(error)}"
-
-            function_response_parts.append(
-                types.Part.from_function_response(
-                    name=function_call.name,
-                    response={"result": str(result)}
-                )
-            )
-
-        # Send tool results back to Gemini
-        contents.append(
-            types.Content(
-                role="user",
-                parts=function_response_parts
-            )
-        )
-
-    return "I reached the maximum of 5 agent steps. Please try a simpler question."
-
-
-
-
-
-# ==========================================
-# 7. CONVERT CHAT HISTORY
-# ==========================================
-
-def convert_history(history):
-
-    contents = []
-
-    for item in history:
-
-        role = (
-            "user"
-            if item["role"] == "user"
-            else "model"
-        )
-
-        content = item.get("content", "")
-
-        if isinstance(content, list):
-
-            text_parts = []
-
-            for block in content:
-
-                if isinstance(block, str):
-
-                    text_parts.append(block)
-
-                elif isinstance(block, dict):
-
-                    text = block.get("text")
-
-                    if isinstance(text, str):
-                        text_parts.append(text)
-
-            content = "\n".join(text_parts)
-
-        elif isinstance(content, dict):
-
-            content = content.get("text", "")
-
-        if isinstance(content, str) and content.strip():
-
-            contents.append({
-                "role": role,
-                "parts": [{"text": content}]
-            })
-
-    return contents
-
-
-# ==========================================
-# 8. INTELLIGENT CHAT ROUTING
-# ==========================================
-
-def is_pdf_question(message, history):
-
-    text = message.lower().strip()
-
-    small_talk = {
-        "hi", "hello", "hey", "hii", "hiii",
-        "ok", "okay", "okkk", "thanks",
-        "thank you", "thankyou", "cool",
-        "great", "nice", "bye",
-        "good morning", "good evening"
-    }
-
-    if text in small_talk:
-        return False
-
-    pdf_keywords = [
-        "pdf", "document", "uploaded file",
-        "uploaded document", "this file",
-        "the file", "this book", "this report",
-        "according to", "based on the document",
-        "from the document", "in the document",
-        "in this document", "in that pdf",
-        "in this pdf", "from this pdf",
-        "page ", "chapter ", "summarize",
-        "what is it about", "what does the document",
-        "what does this pdf"
-    ]
-
-    if any(keyword in text for keyword in pdf_keywords):
-        return True
-
-    followups = [
-        "tell me more", "explain more",
-        "more details", "elaborate",
-        "explain that", "what about that",
-        "what about it", "can you explain",
-        "summarize it", "continue",
-        "give me more information"
-    ]
-
-    if any(phrase in text for phrase in followups):
-
-        recent_history = convert_history(history)[-6:]
-
-        for item in recent_history:
-
-            previous_message = (
-                item["parts"][0]["text"].lower()
-                if item.get("parts")
-                else ""
-            )
-
-            if item["role"] == "user" and any(
-                keyword in previous_message
-                for keyword in pdf_keywords
-            ):
-                return True
-
-    return False
-
-
-# ==========================================
-# 9. EXTRACT UPLOADED FILE PATHS
-# ==========================================
-
-def get_uploaded_paths(files):
-
+def pdf_paths(files):
+    """Paths of the uploaded PDFs, whatever shape Gradio gives them."""
     paths = []
 
-    for file_item in files or []:
-
-        if isinstance(file_item, str):
-
-            path = file_item
-
-        elif isinstance(file_item, dict):
-
-            path = (
-                file_item.get("path")
-                or file_item.get("name")
-            )
-
-        else:
-
-            path = getattr(file_item, "path", None)
+    for item in files or []:
+        path = item if isinstance(item, str) else (
+            item.get("path") if isinstance(item, dict) else getattr(item, "path", None))
 
         if path and str(path).lower().endswith(".pdf"):
             paths.append(str(path))
@@ -799,485 +85,146 @@ def get_uploaded_paths(files):
     return paths
 
 
-# ==========================================
-# 10. MAIN MULTIMODAL CHATBOT
-# ==========================================
+# ------------------------------------------
+# Event handlers (generators, so the screen updates while we work)
+# ------------------------------------------
 
-def chatbot(message, history, rag_data):
+def respond(message, history, document):
+    """Handle one submitted message: process any new PDF, then answer."""
+    text = (message.get("text") or "").strip()
+    paths = pdf_paths(message.get("files"))
 
-    # MultimodalTextbox supplies a dictionary
-    if isinstance(message, dict):
+    if not text and not paths:
+        yield history, gr.skip(), document, gr.skip()
+        return
 
-        user_text = (message.get("text") or "").strip()
+    names = ", ".join(os.path.basename(path) for path in paths)
+    past = history
 
-        uploaded_files = get_uploaded_paths(
-            message.get("files", [])
-        )
+    new_messages = []
 
-    else:
+    if paths:
+        cards = "".join(file_card(os.path.basename(path)) for path in paths)
+        new_messages.append({"role": "user", "content": cards})
 
-        user_text = str(message or "").strip()
-        uploaded_files = []
+    if text:
+        new_messages.append({"role": "user", "content": text})
 
-    updated_rag_data = rag_data
+    history = history + new_messages + [{"role": "assistant", "content": "⏳ *Thinking...*"}]
 
-    try:
-                # ----------------------------------
-        # IMAGE SEARCH ROUTING
-        # ----------------------------------
+    # clear the message box; the stop button replaces send while we work
+    yield (history, gr.MultimodalTextbox(value=None), document,
+           status_text(document, names if paths else None))
 
-        if is_image_search_request(user_text):
+    problem = llm.check_ollama()
 
-            # Remove image-related words to get the search topic
-            query = user_text.lower()
+    if problem:
+        history[-1]["content"] = f"⚠️ {problem}"
+        yield history, gr.skip(), document, status_text(document)
+        return
 
-            for word in [
-                "show me", "show", "find", "search for",
-                "search", "display", "get", "images",
-                "image", "pictures", "picture",
-                "photos", "photo", "of"
-            ]:
-                query = query.replace(word, "")
+    # --- a new PDF: read it while "Thinking..." is shown ---
+    if paths:
+        for step in rag.build_index(paths):
+            if step["stage"] == "error":
+                history[-1]["content"] = f"⚠️ {step['detail']}"
+                yield history, gr.skip(), document, status_text(document)
+                return
 
-            query = query.strip()
+            if step["stage"] == "ready":
+                document = step["document"]
 
-            results = search_images(query)
+        if not text:
+            history[-1]["content"] = (
+                f"✅ **{names}** is ready ({document.pages} pages). Ask me anything about it.")
+            yield history, gr.skip(), document, status_text(document)
+            return
 
-            if not results:
-                return (
-                    f"No images found for {query}. Please try another search.",
-                    updated_rag_data
-                )
+    # --- answer the question ---
+    for answer in chat.chatbot(text, past, document):
+        history[-1]["content"] = answer
+        yield history, gr.skip(), document, gr.skip()
 
-            image_markdown = f"### Images of {query.title()}\n\n"
+    yield history, gr.skip(), document, status_text(document)
 
-            for item in results:
-                image_markdown += (
-                    f"![{item['title']}]({item['image_url']})\n\n"
-                    f"**{item['title']}**\n\n"
-                    f"Artist: {item['artist']}\n\n"
-                    f"License: {item['license']}\n\n"
-                    f"[View original image]({item['source_url']})\n\n"
-                    "---\n\n"
-                )
 
-            return image_markdown, updated_rag_data
+def stop_generating(history, document):
+    """Called when the user presses Stop: keep what was written, mark the rest."""
+    if history:
+        last = chat.message_text(history[-1].get("content"))
 
-        # Process newly attached PDFs
-        if uploaded_files:
+        if last.startswith("⏳"):
+            history[-1] = {"role": "assistant", "content": "*Stopped.*"}
 
-            new_rag_data, status = process_pdfs(uploaded_files)
+    return history, status_text(document)
 
-            if new_rag_data is None:
 
-                return status, rag_data
+def remove_pdf():
+    """Forget the uploaded PDF."""
+    return None, status_text()
 
-            updated_rag_data = new_rag_data
 
-            print(status, flush=True)
+# ------------------------------------------
+# Layout
+# ------------------------------------------
 
-            # If the user only uploads a PDF
-            # without asking a question
-            if not user_text:
-
-                return status, updated_rag_data
-
-        # Empty message and no attachment
-        if not user_text:
-
-            return (
-                "Please enter a message or attach a PDF.",
-                updated_rag_data
-            )
-        
-        # ----------------------------------
-        # DAY 10: AI AGENT ROUTING
-        # ----------------------------------
-
-        lower_text = user_text.lower()
-
-        has_math = (
-            any(char in user_text for char in ["+", "-", "*", "/", "%"])
-            and any(char.isdigit() for char in user_text)
-        ) or "percent" in lower_text or "percentage" in lower_text
-
-        needs_pdf_search = is_pdf_question(user_text, history)
-
-        if has_math or needs_pdf_search:
-
-            agent_answer = run_agent(
-                user_text,
-                updated_rag_data
-            )
-
-            return agent_answer, updated_rag_data
-
-        
-        
-        
-
-        # Decide whether this is a PDF question
-        use_pdf = (
-            updated_rag_data is not None
-            and (
-                bool(uploaded_files)
-                and user_text.lower() not in {
-                    "hi", "hello", "hey", "ok",
-                    "okay", "thanks", "thank you"
-                }
-                or is_pdf_question(user_text, history)
-            )
-        )
-
-        # ----------------------------------
-        # NORMAL AI CHAT
-        # ----------------------------------
-
-        if not use_pdf:
-
-            contents = convert_history(history)
-
-            contents.append({
-                "role": "user",
-                "parts": [{"text": user_text}]
-            })
-
-            for attempt in range(3):
-
-                try:
-
-                    response = client.models.generate_content(
-                        model=CHAT_MODEL,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=system_prompt,
-                            max_output_tokens=500
-                        )
-                    )
-
-                    return response.text, updated_rag_data
-
-                except errors.ServerError:
-
-                    if attempt == 2:
-
-                        return (
-                            "Gemini is temporarily busy. "
-                            "Please try again.",
-                            updated_rag_data
-                        )
-
-                    time.sleep(2 ** attempt)
-
-        # ----------------------------------
-        # PDF QUESTION ANSWERING
-        # ----------------------------------
-
-        retrieved = retrieve_chunks(
-            user_text,
-            updated_rag_data
-        )
-
-        context = ""
-
-        for item in retrieved:
-
-            context += (
-                f"\n[Document: {item['source']} | "
-                f"Page: {item['page']}]\n"
-                f"{item['text']}\n"
-            )
-
-        rag_prompt = f"""
-You are a PDF document assistant.
-
-Answer using ONLY the provided PDF context.
-
-Rules:
-1. Do not use outside knowledge.
-2. If the answer is not available, say:
-   "I don't know based on the uploaded document."
-3. Include the document filename and relevant page numbers.
-4. Never invent facts or page numbers.
-
-PDF CONTEXT:
-{context}
-
-USER QUESTION:
-{user_text}
-"""
-
-        response = client.models.generate_content(
-            model=CHAT_MODEL,
-            contents=rag_prompt,
-            config=types.GenerateContentConfig(
-                max_output_tokens=500,
-                temperature=0.2
-            )
-        )
-
-        return response.text, updated_rag_data
-
-    except Exception as e:
-
-        print("CHATBOT ERROR:", repr(e), flush=True)
-
-        return (
-            "Something went wrong. Please try again.",
-            updated_rag_data
-        )
-    
-# ==========================================
-# UI REDESIGN: PREMIUM GRADIENT THEME
-# ==========================================
-
-custom_css =  """
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-
-.gradio-container {
-    font-family: 'Inter', sans-serif !important;
-    background:
-        radial-gradient(ellipse at top left, #312e81 0%, transparent 40%),
-        radial-gradient(ellipse at bottom right, #581c87 0%, transparent 40%),
-        #0b1020 !important;
-    color: #f8fafc !important;
-}
-
-.gradio-container .main {
-    max-width: 1200px !important;
-}
-
-#main-header {
-    text-align: center;
-    padding: 30px 20px;
-    margin-bottom: 20px;
-}
-
-#main-header h1 {
-    font-size: 38px;
-    font-weight: 800;
-    background: linear-gradient(90deg, #60a5fa, #a78bfa, #f0abfc);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    margin-bottom: 10px;
-}
-
-#main-header p {
-    color: #cbd5e1;
-    font-size: 15px;
-}
-
-#chat-area {
-    border: 1px solid rgba(167, 139, 250, 0.25);
-    border-radius: 22px;
-    padding: 16px;
-    background: rgba(30, 41, 59, 0.65);
-    backdrop-filter: blur(16px);
-    box-shadow: 0 15px 50px rgba(0, 0, 0, 0.25);
-}
-
-footer {
-    display: none !important;
-}
-
-/* SIDEBAR DESIGN */
-
-/* PASTE THE NEW SIDEBAR CSS HERE */
-
-#app-sidebar {
-    background: linear-gradient(
-        180deg,
-        rgba(49, 46, 129, 0.45),
-        rgba(30, 27, 75, 0.35)
-    );
-    border: 1px solid rgba(167, 139, 250, 0.25);
-    border-radius: 20px;
-    padding: 22px;
-    min-height: 85vh;
-}
-
-.sidebar-content h2 {
-    font-size: 25px;
-    font-weight: 800;
-    color: #ffffff;
-}
-
-.sidebar-item {
-    padding: 12px;
-    margin: 8px 0;
-    border-radius: 10px;
-    color: #e2e8f0;
-    background: rgba(255, 255, 255, 0.05);
-}
-
-.sidebar-footer {
-    color: #a78bfa;
-    font-size: 13px;
-    margin-top: 30px;
-}
-/* WELCOME CARD */
-#welcome-card {
-    background: linear-gradient(
-        135deg,
-        rgba(49, 46, 129, 0.65),
-        rgba(88, 28, 135, 0.55)
-    ) !important;
-    border: 1px solid rgba(167, 139, 250, 0.5) !important;
-    border-radius: 18px !important;
-    padding: 22px !important;
-    margin: 20px 0 !important;
-    box-shadow: 0 10px 35px rgba(0, 0, 0, 0.3) !important;
-}
-
-#welcome-card > div {
-    background: transparent !important;
-}
-
-#welcome-card table {
-    width: 100%;
-    border-collapse: collapse;
-}
-
-#welcome-card th,
-#welcome-card td {
-    background: transparent !important;
-    border-color: rgba(167, 139, 250, 0.4) !important;
-    padding: 12px;
-}
-
-#welcome-card h3 {
-    color: #c4b5fd !important;
-}
-/* CHAT MESSAGE DESIGN */
-.message {
-    border-radius: 16px !important;
-    padding: 12px 16px !important;
-    margin: 8px 0 !important;
-}
-
-.message.user {
-    border: 1px solid rgba(96, 165, 250, 0.35) !important;
-}
-
-.message.bot {
-    border: 1px solid rgba(167, 139, 250, 0.3) !important;
-}
-
-/* CHAT INPUT */
-textarea {
-    border-radius: 14px !important;
-}
-/* PREMIUM CHAT INPUT */
-textarea {
-    background: rgba(15, 23, 42, 0.85) !important;
-    color: #f8fafc !important;
-    border: 1px solid rgba(167, 139, 250, 0.4) !important;
-    border-radius: 16px !important;
-    padding: 14px !important;
-}
-
-textarea:focus {
-    border-color: #a78bfa !important;
-    box-shadow: 0 0 15px rgba(167, 139, 250, 0.25) !important;
-}
-
-textarea::placeholder {
-    color: #94a3b8 !important;
-}
-/* SEND BUTTON */
-button[aria-label="Submit"] {
-    background: linear-gradient(135deg, #6366f1, #a855f7) !important;
-    color: white !important;
-    border: none !important;
-    border-radius: 12px !important;
-    transition: all 0.3s ease !important;
-}
-
-button[aria-label="Submit"]:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 5px 18px rgba(139, 92, 246, 0.4) !important;
-}
-
-"""
-
-
-        
-
-# ==========================================
-# 11. GRADIO CHAT INTERFACE
-# ==========================================
-
-with gr.Blocks(css=custom_css, theme=gr.themes.Soft()) as demo:
-    with gr.Row():
-        with gr.Column(scale=1, min_width=220, elem_id="app-sidebar"):
-            gr.HTML("""
-                <div class="sidebar-content">
-                    <h2>✨ AI Studio</h2>
-                    <p class="sidebar-subtitle">Your intelligent workspace</p>
-                    <hr>
-                    <h3>TOOLS</h3>
-                    <div class="sidebar-item">💬 General AI Chat</div>
-                    <div class="sidebar-item">📄 PDF Document Q&A</div>
-                    <div class="sidebar-item">🖼️ Image Search</div>
-                    <div class="sidebar-item">🤖 AI Agent</div>
-                    <hr>
-                    <p class="sidebar-footer">Powered by Gemini AI</p>
-                </div>
-            """)
-
-        with gr.Column(scale=4):
-                   
-            gr.HTML("""
-                <div id="main-header">
-                    <h1>My AI Chatbot</h1>
-                    <p>Your intelligent AI workspace — Chat, Analyze, and Explore.</p>
-                </div>
-            """)
-
-            # Per-browser-session document storage
-            rag_state = gr.State(value=None)
-            gr.Markdown(
-    """
-    ### 👋 Welcome to AI Studio!
-    Your AI workspace is ready. What would you like to do today?
-
-    | Feature | What you can do |
-    |---|---|
-    | 💬 General Chat | Ask questions and explore ideas |
-    | 📄 PDF Assistant | Upload PDFs and ask questions |
-    | 🖼️ Image Search | Find images from Wikimedia Commons |
-    | 🤖 AI Agent | Solve calculations and search documents |
-    """,
-    elem_id="welcome-card"
+THEME = gr.themes.Default(
+    primary_hue="blue",
+    neutral_hue="slate",
+    font=["system-ui", "-apple-system", "Segoe UI", "Roboto", "sans-serif"],
 )
 
-            gr.ChatInterface(
-                fn=chatbot,
-                multimodal=True,
-                textbox=gr.MultimodalTextbox(
-                    file_types=[".pdf"],
-                    file_count="multiple",
-                    sources=["upload"],
-                    placeholder="Message your AI assistant..."
-                ),
-                additional_inputs=[rag_state],
-                additional_outputs=[rag_state],
-                title="Chat with your AI assistant",
-                description=(
-                    "Chat normally or upload PDFs using the + button "
-                    "to ask questions about your documents."
-                )
-            )
+with gr.Blocks(title="Llama AI Chatbot", fill_width=True) as demo:
+    document_state = gr.State(None)  # each browser session keeps its own PDF
 
+    chat_window = gr.Chatbot(
+        height="70vh",
+        show_label=False,
+        elem_id="chat-window",
+        buttons=["copy"],
+        placeholder=(
+            "### Llama AI Chatbot\n"
+            "How can I help? Click **+** to attach a PDF, then ask me about it."
+        ),
+    )
 
-# ==========================================
-# 12. START APPLICATION
-# ==========================================
+    message_box = gr.MultimodalTextbox(
+        file_types=[".pdf"],
+        file_count="multiple",
+        sources=["upload"],
+        placeholder="Ask anything, or click + to attach a PDF",
+        show_label=False,
+        autofocus=True,
+        stop_btn=True,
+        elem_id="message-box",
+    )
+
+    with gr.Row(elem_id="status-row"):
+        status = gr.Markdown(status_text(), elem_id="status")
+        remove_button = gr.Button("Remove PDF", size="sm", variant="secondary",
+                                  scale=0, min_width=110)
+        clear_button = gr.Button("Clear chat", size="sm", variant="secondary",
+                                 scale=0, min_width=110)
+
+    answering = message_box.submit(
+        respond,
+        [message_box, chat_window, document_state],
+        [chat_window, message_box, document_state, status],
+    )
+    message_box.stop(
+        stop_generating, [chat_window, document_state], [chat_window, status],
+        cancels=[answering],
+    )
+    remove_button.click(remove_pdf, None, [document_state, status])
+    clear_button.click(lambda: [], None, chat_window)
 
 
 if __name__ == "__main__":
+    problem = llm.check_ollama()
 
-    demo.launch(
-        server_name="0.0.0.0",
-        server_port=int(os.environ.get("PORT", 7860))
-    )
+    if problem:
+        print("WARNING:", problem, flush=True)
+
+    threading.Thread(target=llm.warm_up, daemon=True).start()
+
+    demo.launch(server_name="0.0.0.0", server_port=config.PORT, theme=THEME, css=CSS)
